@@ -25,18 +25,20 @@ function Rand {
   -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
 }
 function Have($cmd) { [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
-# native commands don't throw on failure; check the exit code explicitly
-# (plain $args, not param(): "-d"/"-e" must reach the native tool, not bind to common parameters)
+# Native commands don't throw on failure; check the exit code explicitly.
+# Keep the remaining arguments as an array even when there is only one item.
+# Otherwise splatting a scalar string such as "ci" can be expanded incorrectly.
 function Run {
-  $exe, $rest = $args
+  $exe = $args[0]
+  $rest = @($args | Select-Object -Skip 1)
   & $exe @rest
   if ($LASTEXITCODE -ne 0) { Die "$exe $($rest -join ' ') failed (exit $LASTEXITCODE)" }
 }
-# run silently and return success; EAP=Continue because PS 5.1 turns redirected
-# native stderr into terminating errors under 'Stop'
+# Run silently and return success; keep remaining arguments as a real array.
 function Test-Native {
   $ErrorActionPreference = 'Continue'
-  $exe, $rest = $args
+  $exe = $args[0]
+  $rest = @($args | Select-Object -Skip 1)
   & $exe @rest *> $null
   $LASTEXITCODE -eq 0
 }
