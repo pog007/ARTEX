@@ -70,6 +70,48 @@ function Ensure-Docker {
   Ok "docker and docker compose detected (engine $(($serverVersion | Out-String).Trim()))"
 }
 
+function Build-DockerImage {
+  $repoPath = (Get-Location).Path
+  $dockerArch = ((& docker info --format '{{.Architecture}}') | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) { Die "failed to detect Docker architecture" }
+
+  switch ($dockerArch) {
+    'x86_64' { $arch = 'amd64' }
+    'amd64'  { $arch = 'amd64' }
+    'aarch64' { $arch = 'arm64' }
+    'arm64'   { $arch = 'arm64' }
+    default { Die "unsupported Docker architecture: $dockerArch" }
+  }
+
+  Info "building frontend with Node 22 container..."
+  Run docker run --rm `
+    -v "${repoPath}:/src" `
+    -w /src/web `
+    node:22-bookworm-slim `
+    sh -lc "npm ci && npm run build:static"
+
+  if (Test-Path server\webui\dist) { Remove-Item -Recurse -Force server\webui\dist }
+  New-Item -ItemType Directory -Force server\webui | Out-Null
+  Copy-Item -Recurse web\out server\webui\dist
+
+  $distDir = "dist\$arch"
+  New-Item -ItemType Directory -Force $distDir | Out-Null
+
+  Info "building Linux/$arch ARTEX binary with Go 1.26 container..."
+  Run docker run --rm `
+    -v "${repoPath}:/src" `
+    -w /src `
+    -e CGO_ENABLED=0 `
+    -e GOOS=linux `
+    -e "GOARCH=$arch" `
+    golang:1.26-bookworm `
+    go build -tags embedui -trimpath -o "dist/$arch/artex" ./cmd/artex
+
+  Info "building local ARTEX runtime image..."
+  Run docker build --build-arg "TARGETARCH=$arch" -t artex:local .
+  Ok "local image built -> artex:local"
+}
+
 # -- 1) All-Docker -----------------------------------------------
 function Install-Docker {
   Ensure-Docker
@@ -87,9 +129,16 @@ function Install-Docker {
   } else {
     Info "reusing existing .env"
   }
-  Info "pulling images and starting..."
-  docker compose pull
-  if ($LASTEXITCODE -ne 0) { Warn "docker compose pull failed; trying with local images" }
+
+  # The upstream Dockerfile expects a pre-built Linux binary under dist/<arch>/artex.
+  # Build that binary and the runtime image locally so forks do not depend on an
+  # external Docker Hub namespace/image being published.
+  Build-DockerImage
+
+  Info "pulling PostgreSQL image..."
+  Run docker compose pull postgres
+
+  Info "starting ARTEX and PostgreSQL..."
   Run docker compose up -d
   Ok "started -> http://localhost:8787"
   Info "view logs: docker compose logs -f artex"
