@@ -47,12 +47,27 @@ function WriteUtf8($path, $text) {
 
 # -- docker environment check ------------------------------------
 function Ensure-Docker {
-  if ((Have docker) -and (Test-Native docker compose version)) {
-    if (-not (Test-Native docker info)) { Die "docker is installed but the engine is not running; start Docker Desktop and retry" }
-    Ok "docker and docker compose detected"; return
+  if (-not (Have docker)) {
+    Warn "docker not detected"
+    Die "please install Docker Desktop (https://www.docker.com/products/docker-desktop/ or: winget install Docker.DockerDesktop) and retry"
   }
-  Warn "docker / docker compose not detected"
-  Die "please install Docker Desktop (https://www.docker.com/products/docker-desktop/ or: winget install Docker.DockerDesktop) and retry"
+
+  # Check Compose separately. Avoid Test-Native here because recent PowerShell
+  # versions can report a false negative when native output streams are redirected.
+  & docker compose version *> $null
+  if ($LASTEXITCODE -ne 0) {
+    Die "docker is installed but Docker Compose is not available"
+  }
+
+  # Query the server directly instead of using redirected `docker info`.
+  # A non-empty server version proves that the Docker Engine is reachable.
+  $serverVersion = & docker version --format '{{.Server.Version}}' 2>$null
+  $dockerExitCode = $LASTEXITCODE
+  if ($dockerExitCode -ne 0 -or [string]::IsNullOrWhiteSpace(($serverVersion | Out-String).Trim())) {
+    Die "docker is installed but the engine is not running; start Docker Desktop and retry"
+  }
+
+  Ok "docker and docker compose detected (engine $(($serverVersion | Out-String).Trim()))"
 }
 
 # -- 1) All-Docker -----------------------------------------------
