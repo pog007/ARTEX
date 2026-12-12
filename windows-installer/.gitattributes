@@ -1,0 +1,3 @@
+# Keep the PowerShell installer CRLF: Windows PowerShell 5.1 misreads LF-only
+# scripts, and git's autocrlf settings differ per machine.
+*.ps1 text eol=crlf

@@ -397,16 +397,6 @@ The UI listens on `127.0.0.1` by default. To reach it from another machine (or f
 ARTEX runs inside WSL), set `ARTEX_BIND_ADDR=0.0.0.0` in `.env` (the setup token still protects the
 first-run claim), or keep loopback and use a reverse proxy or SSH tunnel.
 
-On Windows, run the PowerShell equivalent instead (same menu; Docker Desktop must be installed and
-running, and option ② needs Go and Node ≥ 20.9):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-It layers [`docker-compose.desktop.yml`](#docker-desktop-on-windows-and-macos) over the base file, so
-agent isolation stays enabled on Docker Desktop instead of crash-looping on the host bind mounts.
-
 ### Option 2: Docker (Compose checkout build or prebuilt GHCR image)
 
 Build from a checkout with Docker Compose:

@@ -1,11 +1,14 @@
 # ARTEX install script (Windows): 1) all-Docker  2) local build & run
 #
-# Usage (from the repo root, in PowerShell):
-#   powershell -ExecutionPolicy Bypass -File .\install.ps1
+# Usage, from a checkout of https://github.com/BaaRai/ARTEX (no edit to the
+# upstream files is required; this script is a drop-in):
+#   powershell -ExecutionPolicy Bypass -File .\windows-installer\install.ps1
 #
 # Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less files as ANSI.
+[CmdletBinding()]
+param([string]$RepoRoot = '')
+
 $ErrorActionPreference = 'Stop'
-Set-Location -LiteralPath $PSScriptRoot
 # pipe text to native tools (psql) as UTF-8 instead of ASCII
 $OutputEncoding = New-Object System.Text.UTF8Encoding $false
 
@@ -25,6 +28,24 @@ function Rand {
   -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
 }
 function Have($cmd) { [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
+# The installer is a drop-in for an upstream checkout, so it must not depend on
+# living at the repo root: accept the checkout the script sits in, that
+# checkout's parent, or an explicit -RepoRoot.
+function Resolve-RepoRoot($scriptDir, $explicit) {
+  if ($explicit -ne '') {
+    if (Test-Path (Join-Path $explicit 'docker-compose.yml')) { return (Resolve-Path -LiteralPath $explicit).Path }
+    Die "-RepoRoot '$explicit' does not contain docker-compose.yml"
+  }
+  foreach ($c in @($scriptDir, (Split-Path -Parent $scriptDir))) {
+    if ($c -and (Test-Path (Join-Path $c 'docker-compose.yml'))) { return (Resolve-Path -LiteralPath $c).Path }
+  }
+  if (Have git) {
+    $top = (& git -C $scriptDir rev-parse --show-toplevel 2>$null | Out-String).Trim()
+    if ($top -ne '' -and (Test-Path (Join-Path $top 'docker-compose.yml'))) { return $top }
+  }
+  Die "cannot find the ARTEX checkout: no docker-compose.yml next to this script or one level up. Run it from a checkout of BaaRai/ARTEX, or pass -RepoRoot <path>"
+}
+Set-Location -LiteralPath (Resolve-RepoRoot $PSScriptRoot $RepoRoot)
 # Native commands don't throw on failure; check the exit code explicitly.
 # Keep the remaining arguments as an array even when there is only one item.
 # Otherwise splatting a scalar string such as "ci" can be expanded incorrectly.
