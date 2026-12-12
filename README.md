@@ -404,6 +404,9 @@ running, and option ② needs Go and Node ≥ 20.9):
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
+It layers [`docker-compose.desktop.yml`](#docker-desktop-on-windows-and-macos) over the base file, so
+agent isolation stays enabled on Docker Desktop instead of crash-looping on the host bind mounts.
+
 ### Option 2: Docker (Compose checkout build or prebuilt GHCR image)
 
 Build from a checkout with Docker Compose:

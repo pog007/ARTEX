@@ -42,9 +42,83 @@ function Test-Native {
   & $exe @rest *> $null
   $LASTEXITCODE -eq 0
 }
-# BOM-less UTF-8: Go's JSON parser rejects a BOM
+# BOM-less UTF-8: Go's JSON parser rejects a BOM, and CRLF in .env would leave a
+# trailing CR inside every value Compose reads.
 function WriteUtf8($path, $text) {
   [System.IO.File]::WriteAllText((Join-Path $PWD $path), $text, (New-Object System.Text.UTF8Encoding $false))
+}
+# -- .env helpers ------------------------------------------------
+function Read-EnvLines {
+  if (Test-Path .env) { @(Get-Content -LiteralPath .env) } else { @() }
+}
+function Get-EnvValue($Key) {
+  $lines = @(Read-EnvLines)
+  $pattern = '^' + [regex]::Escape($Key) + '=(.*)$'
+  $hit = $lines | Where-Object { $_ -match $pattern } | Select-Object -First 1
+  if ($null -eq $hit) { return '' }
+  ([regex]::Match($hit, $pattern)).Groups[1].Value.Trim()
+}
+function Set-EnvValue($Lines, $Key, $Value) {
+  $found = $false
+  $out = foreach ($l in @($Lines)) {
+    if ($l -match ('^\s*' + [regex]::Escape($Key) + '=')) { $found = $true; "$Key=$Value" }
+    elseif ($l -match ('^\s*#\s*' + [regex]::Escape($Key) + '=')) { $found = $true; "$Key=$Value" }
+    else { $l }
+  }
+  $out = @($out)
+  if (-not $found) { $out += "$Key=$Value" }
+  ,$out
+}
+# version/revision stamped into the build from the checkout, empty outside git
+function Get-BuildIdentity {
+  $id = @{ Version = ''; Revision = '' }
+  if (-not (Have git)) { return $id }
+  $inside = (& git rev-parse --is-inside-work-tree 2>$null | Out-String).Trim()
+  if ($inside -ne 'true') { return $id }
+  $ver = (& git describe --tags --always --dirty 2>$null | Out-String).Trim()
+  if ([string]::IsNullOrEmpty($ver)) { $ver = (& git rev-parse --short HEAD 2>$null | Out-String).Trim() }
+  if (-not [string]::IsNullOrEmpty($ver)) { $id.Version = $ver }
+  $rev = (& git rev-parse HEAD 2>$null | Out-String).Trim()
+  if (-not [string]::IsNullOrEmpty($rev)) { $id.Revision = $rev }
+  $id
+}
+# config.json carries the database password: drop inherited ACEs and grant the
+# current user only (the Windows counterpart of chmod 600).
+function Restrict-File($path) {
+  try {
+    & icacls $path /inheritance:r /grant:r "$($env:USERNAME):(R,W)" *> $null
+  } catch {
+    Warn "could not restrict permissions on $path; restrict it manually"
+  }
+}
+
+# Docker Desktop (the only Docker engine on Windows) serves ./data, ./keys and
+# ./skills as bind mounts the container cannot lock down, so the agent-isolation
+# self-test refuses to start and the panel crash-loops. The desktop overlay swaps
+# those three mounts for Docker-managed named volumes, keeping isolation enabled.
+$ComposeFiles = @('-f', 'docker-compose.yml', '-f', 'docker-compose.desktop.yml')
+
+# A bind-mount deployment that already holds sealed secrets must seed the named
+# volumes before the first up: otherwise the panel starts against a database
+# whose secrets it cannot decrypt with an empty keys volume.
+function Test-VolumeMigration {
+  if ((Get-EnvValue 'ARTEX_SECRET_KEY') -ne '') { return }
+  $populated = $false
+  foreach ($d in @('keys', 'data')) {
+    if (Test-Path $d) {
+      if (@(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue).Count -gt 0) { $populated = $true }
+    }
+  }
+  if (-not $populated) { return }
+  Warn "existing ./keys or ./data found: this install moves them into Docker volumes."
+  Warn "if that database already holds encrypted secrets, seed the volumes BEFORE the first up:"
+  Write-Host "    docker compose -f docker-compose.yml -f docker-compose.desktop.yml create artex"
+  Write-Host "    docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./keys/. artex:/app/keys"
+  Write-Host "    docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./data/. artex:/app/data"
+  Warn "or set ARTEX_SECRET_KEY in .env; then rerun this script."
+  if ((Ask 'Continue anyway? (y/n)' 'n') -ne 'y') {
+    Die "aborted: seed the volumes or set ARTEX_SECRET_KEY and rerun"
+  }
 }
 
 # -- docker environment check ------------------------------------
@@ -61,6 +135,13 @@ function Ensure-Docker {
     Die "docker is installed but Docker Compose is not available"
   }
 
+  # The checkout build is BuildKit-only: without the buildx plugin Compose falls
+  # back to the legacy builder and the Dockerfile stops at the first stage.
+  & docker buildx version *> $null
+  if ($LASTEXITCODE -ne 0) {
+    Die "docker buildx not detected; the image build needs it. Docker Desktop includes it; otherwise update Docker Desktop or install the buildx plugin"
+  }
+
   # Query the server directly instead of using redirected `docker info`.
   # A non-empty server version proves that the Docker Engine is reachable.
   $serverVersion = & docker version --format '{{.Server.Version}}' 2>$null
@@ -72,78 +153,56 @@ function Ensure-Docker {
   Ok "docker and docker compose detected (engine $(($serverVersion | Out-String).Trim()))"
 }
 
-function Build-DockerImage {
-  $repoPath = (Get-Location).Path
-  $dockerArch = ((& docker info --format '{{.Architecture}}') | Out-String).Trim()
-  if ($LASTEXITCODE -ne 0) { Die "failed to detect Docker architecture" }
-
-  switch ($dockerArch) {
-    'x86_64' { $arch = 'amd64' }
-    'amd64'  { $arch = 'amd64' }
-    'aarch64' { $arch = 'arm64' }
-    'arm64'   { $arch = 'arm64' }
-    default { Die "unsupported Docker architecture: $dockerArch" }
-  }
-
-  Info "building frontend with Node 22 container..."
-  Run docker run --rm `
-    -v "${repoPath}:/src" `
-    -w /src/web `
-    node:22-bookworm-slim `
-    sh -lc "npm ci && npm run build:static"
-
-  if (Test-Path server\webui\dist) { Remove-Item -Recurse -Force server\webui\dist }
-  New-Item -ItemType Directory -Force server\webui | Out-Null
-  Copy-Item -Recurse web\out server\webui\dist
-
-  $distDir = "dist\$arch"
-  New-Item -ItemType Directory -Force $distDir | Out-Null
-
-  Info "building Linux/$arch ARTEX binary with Go 1.26 container..."
-  Run docker run --rm `
-    -v "${repoPath}:/src" `
-    -w /src `
-    -e CGO_ENABLED=0 `
-    -e GOOS=linux `
-    -e "GOARCH=$arch" `
-    golang:1.26-bookworm `
-    go build -tags embedui -trimpath -o "dist/$arch/artex" ./cmd/artex
-
-  Info "building local ARTEX runtime image..."
-  Run docker build --build-arg "TARGETARCH=$arch" -t artex:local .
-  Ok "local image built -> artex:local"
-}
-
-# -- 1) All-Docker -----------------------------------------------
-function Install-Docker {
-  Ensure-Docker
+# -- .env for the all-Docker path --------------------------------
+# The panel and the runner fail closed unless ARTEX_RUNNER_TOKEN is set, so the
+# token is generated with the rest of the setup instead of being left empty.
+function Ensure-Env {
   if (-not (Test-Path .env)) {
-    $lines = if (Test-Path .env.example) { Get-Content .env.example } else { @() }
+    $lines = if (Test-Path .env.example) { @(Get-Content .env.example) } else { @() }
     $pw  = Ask 'Postgres password (press Enter to generate randomly)' (Rand)
     $key = Ask 'ANTHROPIC_API_KEY (may be empty, configure later in the UI)' ''
-    $lines = $lines | ForEach-Object {
-      if ($_ -like 'POSTGRES_PASSWORD=*') { "POSTGRES_PASSWORD=$pw" }
-      elseif ($_ -like 'ANTHROPIC_API_KEY=*') { "ANTHROPIC_API_KEY=$key" }
-      else { $_ }
-    }
-    WriteUtf8 '.env' (($lines -join "`n") + "`n")
+    $lines = Set-EnvValue $lines 'POSTGRES_PASSWORD' $pw
+    $lines = Set-EnvValue $lines 'ANTHROPIC_API_KEY' $key
+    # a handwritten .env may carry CRLF; rewriting it as LF normalizes it
+    WriteUtf8 '.env' ((@($lines) -join "`n") + "`n")
     Ok ".env generated (POSTGRES_PASSWORD set)"
   } else {
     Info "reusing existing .env"
   }
 
-  # The upstream Dockerfile expects a pre-built Linux binary under dist/<arch>/artex.
-  # Build that binary and the runtime image locally so forks do not depend on an
-  # external Docker Hub namespace/image being published.
-  Build-DockerImage
+  $lines = @(Read-EnvLines)
+  if ((Get-EnvValue 'ARTEX_RUNNER_TOKEN') -eq '') {
+    $lines = Set-EnvValue $lines 'ARTEX_RUNNER_TOKEN' (Rand)
+    Ok "ARTEX_RUNNER_TOKEN generated"
+  }
+  $id = Get-BuildIdentity
+  if ($id.Version -ne '') {
+    $lines = Set-EnvValue $lines 'ARTEX_VERSION' $id.Version
+    if ($id.Revision -ne '') { $lines = Set-EnvValue $lines 'ARTEX_REVISION' $id.Revision }
+    Ok "Build identity: $($id.Version)"
+  }
+  WriteUtf8 '.env' ((@($lines) -join "`n") + "`n")
+}
 
-  Info "pulling PostgreSQL image..."
-  Run docker compose pull postgres
+# -- 1) All-Docker -----------------------------------------------
+function Install-Docker {
+  Ensure-Docker
+  Ensure-Env
 
-  Info "starting ARTEX and PostgreSQL..."
-  Run docker compose up -d
-  Ok "started -> http://localhost:8787"
-  Info "view logs: docker compose logs -f artex"
+  # The Dockerfile builds the frontend and the Go binary in its own stages, so
+  # nothing has to be prebuilt on the host. artex-worker and artex-egress-proxy
+  # live in the build-only profile: a plain `up -d` skips them and the first
+  # task then fails with "No such image: artex-egress-proxy:local" (#900).
+  Info "building the panel and the sandbox images from this checkout..."
+  Run docker compose @ComposeFiles build artex artex-runner
+  Run docker compose @ComposeFiles --profile build-only build artex-worker artex-egress-proxy
+
+  Test-VolumeMigration
+  Info "starting... (the first start pulls PostgreSQL)"
+  Run docker compose @ComposeFiles up -d
+  Ok "started -> http://localhost:8787 (agent isolation enabled via the desktop overlay)"
+  Info "setup token: docker compose @ComposeFiles logs artex | Select-String 'Setup token'"
+  Info "view logs: docker compose @ComposeFiles logs -f artex"
 }
 
 # -- 2) Local build & run ----------------------------------------
@@ -160,7 +219,8 @@ function Install-Local {
         Info "reusing existing artex-pg container"
         Run docker start artex-pg | Out-Null
       } else {
-        Run docker run -d --name artex-pg -p 5432:5432 `
+        # loopback only: the database has no business answering on the LAN
+        Run docker run -d --name artex-pg -p 127.0.0.1:5432:5432 `
           -e POSTGRES_USER=artex -e "POSTGRES_PASSWORD=$pw" -e POSTGRES_DB=artex `
           -v artex-pg:/var/lib/postgresql/data postgres:16-alpine
       }
@@ -191,13 +251,21 @@ function Install-Local {
 
   # generate config.json (ConvertTo-Json escapes quotes/backslashes in the password)
   WriteUtf8 'config.json' ((@{ database = $db } | ConvertTo-Json) + "`n")
-  Ok "config.json generated"
+  Restrict-File 'config.json'
+  Ok "config.json generated (restricted to $($env:USERNAME))"
 
   # go environment check
-  if (-not (Have go)) { Die "Go not detected; please install Go (>=1.26) first: https://go.dev/dl/" }
+  if (-not (Have go)) { Die "Go not detected; please install Go (>=1.26.11) first: https://go.dev/dl/" }
   Ok "Go: $(go version)"
 
   $env:CGO_ENABLED = '0'
+  $id = Get-BuildIdentity
+  $ldflags = if ($id.Version -ne '') {
+    $l = "-X main.version=$($id.Version)"
+    if ($id.Revision -ne '') { $l = "$l -X main.revision=$($id.Revision)" }
+    $l
+  } else { '' }
+
   # embedding the frontend requires node to produce the static assets
   if ((Have npm.cmd) -and (Have node)) {
     $nodeVer = [version]((node -v).TrimStart('v'))
@@ -205,7 +273,7 @@ function Install-Local {
     Info "building frontend static assets..."
     Push-Location web
     try {
-      Run npm.cmd ci
+      Run npm.cmd ci --ignore-scripts
       # build:static uses POSIX "NEXT_EXPORT=1 next build", which cmd.exe can't run
       $env:NEXT_EXPORT = '1'
       Run npx.cmd next build
@@ -217,10 +285,10 @@ function Install-Local {
     New-Item -ItemType Directory -Force server\webui | Out-Null
     Copy-Item -Recurse web\out server\webui\dist
     Info "compiling embedded single binary..."
-    Run go build -tags embedui -trimpath -o artex.exe ./cmd/artex
+    Run go build -tags embedui -trimpath -ldflags $ldflags -o artex.exe ./cmd/artex
   } else {
     Warn "npm not detected: building a backend WITHOUT the embedded frontend (run npm run dev separately for the frontend)"
-    Run go build -o artex.exe ./cmd/artex
+    Run go build -ldflags $ldflags -o artex.exe ./cmd/artex
   }
   Ok "build complete -> .\artex.exe"
 
